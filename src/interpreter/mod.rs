@@ -214,6 +214,9 @@ impl<'txin> Interpreter<'txin> {
             }
         }
         let mut cache = bitcoin::sighash::SighashCache::new(tx);
+        if let Some(success) = self.verify_unified_sig(secp, &mut cache, input_idx, prevouts, sig) {
+            return success;
+        }
         match sig {
             KeySigPair::Ecdsa(key, ecdsa_sig) => {
                 let script_pubkey = self.script_code.as_ref().expect("Legacy have script code");
@@ -281,6 +284,82 @@ impl<'txin> Interpreter<'txin> {
                 success.unwrap_or(false) // unwrap_or_default checks for errors, while success would have checksig results
             }
         }
+    }
+
+    /// Verifies a signature that opts in to the BLAKE2b unified sighash with
+    /// [`sighash::SIGHASH_UNIFIED`], for every script type. Returns `None` for a signature
+    /// without the bit, which keeps the legacy, BIP143 and BIP341 messages in `verify_sig`.
+    fn verify_unified_sig<C: secp256k1::Verification, T: Borrow<TxOut>>(
+        &self,
+        secp: &secp256k1::Secp256k1<C>,
+        cache: &mut sighash::SighashCache<&bitcoin::Transaction>,
+        input_idx: usize,
+        prevouts: &sighash::Prevouts<T>,
+        sig: &KeySigPair,
+    ) -> Option<bool> {
+        let unified = match sig {
+            KeySigPair::Ecdsa(_, ecdsa_sig) => ecdsa_sig.sighash_type.is_unified(),
+            KeySigPair::Schnorr(_, schnorr_sig) => schnorr_sig.sighash_type.is_unified(),
+        };
+        if !unified {
+            return None;
+        }
+        // The message commits to every spent output.
+        let prevouts = match prevouts {
+            sighash::Prevouts::All(prevouts) => *prevouts,
+            sighash::Prevouts::One(..) => return Some(false),
+        };
+        let (spend, sighash_u32) = match sig {
+            KeySigPair::Ecdsa(_, ecdsa_sig) => {
+                let script_code = self.script_code.as_ref().expect("Legacy have script code");
+                let spend = if self.is_legacy() {
+                    sighash::UnifiedSpend::Base { script_code }
+                } else if self.is_segwit_v0() {
+                    sighash::UnifiedSpend::WitnessV0 { script_code }
+                } else {
+                    // taproot(or future) signatures in segwitv0 context
+                    return Some(false);
+                };
+                (spend, ecdsa_sig.sighash_type.to_u32())
+            }
+            KeySigPair::Schnorr(_, schnorr_sig) => {
+                // As in the BIP341 path, the annex and OP_CODESEPARATOR are not tracked here. A
+                // spend that uses them was signed over another message, so it fails rather than
+                // passes.
+                let spend = if self.is_taproot_v1_key_spend() {
+                    sighash::UnifiedSpend::TaprootKey { annex: None }
+                } else if self.is_taproot_v1_script_spend() {
+                    let tap_script = self.script_code.as_ref().expect(
+                        "Internal Hack: Saving leaf script instead\
+                        of script code for script spend",
+                    );
+                    sighash::UnifiedSpend::TaprootScript {
+                        annex: None,
+                        leaf_hash: taproot::TapLeafHash::from_script(
+                            tap_script,
+                            taproot::LeafVersion::TapScript,
+                        ),
+                        code_separator_pos: u32::MAX,
+                    }
+                } else {
+                    // schnorr sigs in ecdsa descriptors
+                    return Some(false);
+                };
+                (spend, schnorr_sig.sighash_type as u32)
+            }
+        };
+        let msg = match cache.unified_signature_hash(input_idx, prevouts, spend, sighash_u32) {
+            Ok(hash) => secp256k1::Message::from_digest(hash.to_byte_array()),
+            Err(_) => return Some(false),
+        };
+        Some(match sig {
+            KeySigPair::Ecdsa(key, ecdsa_sig) => secp
+                .verify_ecdsa(&msg, &ecdsa_sig.signature, &key.inner)
+                .is_ok(),
+            KeySigPair::Schnorr(xpk, schnorr_sig) => secp
+                .verify_schnorr(&schnorr_sig.signature, &msg, xpk)
+                .is_ok(),
+        })
     }
 
     /// Creates an iterator over the satisfied spending conditions
